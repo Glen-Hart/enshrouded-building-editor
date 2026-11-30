@@ -50,24 +50,27 @@ public sealed partial class BuildingEditorMod
     {
         int stride = box.SizeX;
         int plane = stride * box.SizeY;
-        return cells[index - 1].Fill == 0 || cells[index + 1].Fill == 0 ||
-            cells[index - stride].Fill == 0 || cells[index + stride].Fill == 0 ||
-            cells[index - plane].Fill == 0 || cells[index + plane].Fill == 0;
+        return IsOpenFace(cells[index - 1]) || IsOpenFace(cells[index + 1]) ||
+            IsOpenFace(cells[index - stride]) || IsOpenFace(cells[index + stride]) ||
+            IsOpenFace(cells[index - plane]) || IsOpenFace(cells[index + plane]);
+
+        // Partial terrain can leave an on-block growth face visible, as observed beside rubble in World 2.
+        static bool IsOpenFace(Voxel neighbor) => neighbor.Fill == 0 ||
+            (neighbor.Material != 0 && !neighbor.IsBuilding && neighbor.Fill < byte.MaxValue);
     }
 
-    private static string? BlockGrowthName(ushort raw) => raw switch
+    private static string? BlockGrowthName(byte fill) => fill switch
     {
-        0x37d0 or 0x37ca => "Climbing Rose (on block)",
-        _ => (raw >> 8) switch
-        {
-            0x17 => "Ivy (on block)",
-            0x27 => "Mycelium (on block)",
-            _ => null
-        }
+        0x17 => "Ivy (on block)",
+        0x27 => "Mycelium (on block)",
+        0x37 => "Climbing Rose (on block)",
+        0x47 => "Wisteria (on block)",
+        _ => null
     };
 
     private static void ScanAreaBatch(CellBox core, CellBox box, Voxel[] cells, BaseId zone,
-        AltarArea? altar, HashSet<CellPos>? visible, HashSet<byte> materials, List<CleanupBatch> cleanup)
+        AltarArea? altar, HashSet<CellPos>? selected, HashSet<byte> materials, List<CleanupBatch> cleanup,
+        HashSet<CellPos>? visible = null, ushort[]? materialSnapshot = null)
     {
         var matches = new List<CleanupMatch>();
         for (int z = 0; z < core.SizeZ; z++)
@@ -78,26 +81,30 @@ public sealed partial class BuildingEditorMod
             int index = IndexAt(box, position);
             var voxel = cells[index];
             bool airGrowth = IsAirGrowth(voxel);
-            if (!airGrowth && (!HasMaterial(voxel) || (visible is not null && !visible.Contains(position))))
+            if (!airGrowth && (!HasMaterial(voxel) || (selected is not null && !selected.Contains(position))))
                 continue;
             bool canClean = airGrowth || (voxel.IsBuilding && voxel.Fill is not (0 or 96 or byte.MaxValue) &&
-                ((voxel.Raw & DecayMask) != 0 || BlockGrowthName(voxel.Raw) is not null));
-            if ((!canClean && materials.Contains(voxel.Material)) || !InScope(zone, altar, Build.CenterOf(position)))
+                ((voxel.Raw & DecayMask) != 0 || BlockGrowthName(voxel.Fill) is not null));
+            if ((materialSnapshot is null && !canClean && materials.Contains(voxel.Material)) ||
+                !InScope(zone, altar, Build.CenterOf(position)))
                 continue;
             if (airGrowth)
             {
-                int owner = GrowthOwner(cells, box, index, visible);
+                int owner = GrowthOwner(cells, box, index, selected);
                 if (owner != 0)
                     matches.Add(new(index, voxel.Raw, new((byte)owner, GrowthNames[voxel.Fill - 1], AirGrowthMask)));
                 continue;
             }
 
-            materials.Add(voxel.Material);
+            if (visible is null || visible.Contains(position))
+                materials.Add(voxel.Material);
+            if (materialSnapshot is not null)
+                materialSnapshot[IndexAt(core, position)] = voxel.Raw;
             if (!canClean)
                 continue;
             if ((voxel.Raw & DecayMask) != 0)
                 matches.Add(new(index, voxel.Raw, new(voxel.Material, "Decay", DecayMask)));
-            if (BlockGrowthName(voxel.Raw) is { } growth && HasExposedGrowthFace(cells, box, index))
+            if (BlockGrowthName(voxel.Fill) is { } growth && HasExposedGrowthFace(cells, box, index))
                 matches.Add(new(index, voxel.Raw, new(voxel.Material, growth, BlockGrowthMask)));
         }
         if (matches.Count != 0)
@@ -112,7 +119,7 @@ public sealed partial class BuildingEditorMod
             rows.Select(row => row.Count()).ToArray(), new bool[rows.Length]));
     }
 
-    private void DrawCleanup(UiDraw ui, CleanupResults results, CameraSelection? area, AltarSelection? altar)
+    private void DrawCleanup(UiDraw ui, CleanupResults results, CameraSelection? area, AltarSelection? altar, bool replacesUndo)
     {
         if (results.Rows.Length == 0)
         {
@@ -121,17 +128,25 @@ public sealed partial class BuildingEditorMod
         }
 
         if (ui.Button("Select all"))
-        {
             Array.Fill(results.Selected, true);
-            Volatile.Write(ref preview, null);
-        }
+        ui.SameLine();
+        if (ui.Button("Select Decay Only"))
+            SelectCleanupRows(decayOnly: true);
+        ui.SameLine();
+        if (ui.Button("Select Overgrowth Only"))
+            SelectCleanupRows(decayOnly: false);
         ui.SameLine();
         if (ui.Button("Clear selection"))
-        {
             Array.Clear(results.Selected);
-            Volatile.Write(ref preview, null);
+
+        void SelectCleanupRows(bool decayOnly)
+        {
+            for (int index = 0; index < results.Rows.Length; index++)
+                results.Selected[index] = (results.Rows[index].Mask == DecayMask) == decayOnly;
         }
-        if (ui.Button("Preview cleanup"))
+        int selectedCount = results.Selected.Count(selected => selected);
+        ui.SameLine();
+        if (DrawActionButton(ui, "Perform Cleanup", highlighted: selectedCount != 0))
         {
             var selected = results.Rows.Where((_, index) => results.Selected[index]).ToHashSet();
             if (selected.Count == 0)
@@ -149,32 +164,86 @@ public sealed partial class BuildingEditorMod
                             return new CellEdit(group.Key, before, (ushort)(before & ~remove),
                                 IsAirGrowth(new Voxel(before)) ? group.First().Kind.Material : (byte)0);
                         }).ToArray())).Where(batch => batch.Cells.Length != 0).ToArray();
-                Volatile.Write(ref preview, new EditPlan(area?.Session ?? altar!.Session, area?.Base ?? altar!.Base,
-                    altar?.Altar, "Decay & Overgrowth cleanup", batches, false, true, CameraCells(area)));
+                string scopeLabel = area is null ? Scopes[(int)altar!.Scope] : includeUnseen
+                    ? $"Camera Area · {UnseenBoundaries[area.UnseenAltar is null ? 1 : 0]}"
+                    : "Camera Area";
+                var plan = new EditPlan(area?.Session ?? altar!.Session, area?.Base ?? altar!.Base,
+                    area?.UnseenAltar ?? altar?.Altar, $"Decay & Overgrowth cleanup · {scopeLabel}", batches,
+                    false, true, area?.CleanupCells);
+                Queue(() => ExecuteEdit(plan, restoring: false));
+                return;
             }
         }
 
-        bool visible = ui.BeginChild("cleanup-results-scroll", 0, 145);
+        if (selectedCount != 0)
+            ui.TextWrapped($"{selectedCount:N0} of {results.Rows.Length:N0} rows selected for cleanup.");
+
+        if (replacesUndo)
+            ui.TextWrapped("Perform Cleanup replaces the previous Undo when cells are updated.");
+
+        float resultsHeight = Math.Max(145, ui.Cursor.AvailHeight - ui.Cursor.FontSize * 4);
+        bool visible = ui.BeginChild("cleanup-results-scroll", 0, resultsHeight);
         if (visible)
             DrawCleanupRows(ui, results);
         ui.EndChild();
     }
 
+    private static bool DrawActionButton(UiDraw ui, string text, bool highlighted)
+    {
+        if (!highlighted)
+            return ui.Button(text);
+
+        Color accent = ui.Palette.Accent;
+        float brightness = (accent.R * 0.299f + accent.G * 0.587f + accent.B * 0.114f) / 255f;
+        using var background = ui.PushColor(UiColorSlot.Button, accent);
+        using var hovered = ui.PushColor(UiColorSlot.ButtonHovered, accent);
+        using var active = ui.PushColor(UiColorSlot.ButtonActive, accent);
+        using var label = ui.PushColor(UiColorSlot.Text, brightness >= 0.5f ? Color.Black : Color.White);
+        return ui.Button(text);
+    }
+
     private void DrawCleanupRows(UiDraw ui, CleanupResults results)
     {
-        if (!ui.BeginTable("cleanup-results", ["Select", "Effect", "Material", "Cells"]))
-            return;
+        var cursor = ui.Cursor;
+        float padding = cursor.FontSize;
+        float effectX = cursor.X + ui.MeasureText("Select", 0).Width + padding;
+        float countX = effectX + results.Rows.Max(row => ui.MeasureText(row.Effect, 0).Width) + padding;
+        float countWidth = results.Counts.Max(count => ui.MeasureText(count.ToString("N0"), 0).Width);
+        float materialX = countX + Math.Max(countWidth, ui.MeasureText("Cells", 0).Width) + padding;
+        bool useColumns = materialX - cursor.X + padding * 8 <= cursor.AvailWidth;
+
+        if (useColumns)
+        {
+            ui.Text("Select");
+            ui.SameLine(effectX, 0);
+            ui.Text("Effect");
+            ui.SameLine(countX, 0);
+            ui.Text("Cells");
+            ui.SameLine(materialX, 0);
+            ui.Text("Material");
+            ui.Separator();
+        }
+
         for (int index = 0; index < results.Rows.Length; index++)
         {
             var row = results.Rows[index];
-            ui.NextRow();
-            if (ui.NextColumn() && ui.Checkbox($"##cleanup-{index}", ref results.Selected[index]))
-                Volatile.Write(ref preview, null);
-            if (ui.NextColumn()) ui.Text(row.Effect);
-            if (ui.NextColumn()) ui.Text(MaterialName(row.Material));
-            if (ui.NextColumn()) ui.Text(results.Counts[index].ToString("N0"));
+            string count = results.Counts[index].ToString("N0");
+            string material = MaterialName(row.Material);
+            if (!useColumns)
+            {
+                ui.Checkbox($"{row.Effect} ({count})##cleanup-{index}", ref results.Selected[index]);
+                ui.TextWrapped(material);
+                continue;
+            }
+
+            ui.Checkbox($"##cleanup-{index}", ref results.Selected[index]);
+            ui.SameLine(effectX, 0);
+            ui.Text(row.Effect);
+            ui.SameLine(countX, 0);
+            ui.Text(count);
+            ui.SameLine(materialX, 0);
+            ui.TextWrapped(material);
         }
-        ui.EndTable();
     }
 
     private static bool CleanupStillValid(EditPlan plan, CellBox box, Voxel[] cells, CellEdit edit)

@@ -11,14 +11,49 @@ public sealed partial class BuildingEditorMod : Mod
     private static readonly string[] Actions = ["Replace", "Remove"];
     private const byte PinkShroudSlimeId = 94;
     private static readonly HashSet<byte> ExcludedReplacementMaterials =
-        [24, 35, 48, 50, 68, 82, 83, 84, 85, 98, 116, 187, 188, 189, 190];
+        [24, 35, 48, 50, 187, 188, 189, 190];
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(5);
 
-    private int scope, tab, action, source, destination, pending;
+    private int scope, action, source, destination, pending;
     private bool includeUnseen, needsRefresh;
+    private bool removeAllDepth = true;
+    private const int DefaultHorizontalDepth = 5;
+    private int horizontalDepth = DefaultHorizontalDepth;
+    private const int MaxHorizontalDepth = 24;
+    private const string HorizontalDepthKey = "horizontalAirDepth";
+    private const string RemoveAllDepthKey = "removeAllDepth";
+    private const string UnseenBoundaryKey = "unseenBoundary";
+    private const string DefaultAreaKey = "defaultArea";
+    private int defaultArea;
+    private static readonly string[] UnseenBoundaries = ["Current Flame Altar", "All adjoining Flame Altars"];
+    private int unseenBoundary;
+    private ModConfig<EditorSettings> settings = null!;
+    private string? settingsError;
+
+    public sealed class EditorSettings
+    {
+        [ConfigKey(DefaultAreaKey)]
+        [Range(0, 2)]
+        public int DefaultArea { get; set; }
+
+        [ConfigKey(UnseenBoundaryKey)]
+        [Range(0, 1)]
+        public int UnseenBoundary { get; set; }
+
+        [ConfigKey(RemoveAllDepthKey)]
+        public bool RemoveAllDepth { get; set; } = true;
+
+        [ConfigKey(HorizontalDepthKey)]
+        [Range(0, MaxHorizontalDepth)]
+        public int HorizontalAirDepth { get; set; } = DefaultHorizontalDepth;
+    }
     private MaterialField materialField;
     private string materialFilter = "";
+    private string removalFilter = "";
+    private readonly HashSet<byte> removalMaterials = [];
     private long worldSession;
+    private long displayedSession;
+    private BaseId? editingBase;
     private string status = "Choose an area and scan it before editing.";
     private MaterialCatalog? materials;
     private CameraSelection? cameraArea;
@@ -26,7 +61,6 @@ public sealed partial class BuildingEditorMod : Mod
     private byte[]? displayedIds;
     private MaterialChoice[]? displayedCatalog;
     private MaterialChoice[]? areaPicker;
-    private EditPlan? preview;
     private EditPlan? undo;
     private ScanProgress? scanProgress;
     private ScanCancellation? activeScan;
@@ -34,6 +68,8 @@ public sealed partial class BuildingEditorMod : Mod
     private sealed class ScanCancellation
     {
         private int requested;
+        private readonly long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        public TimeSpan Elapsed => System.Diagnostics.Stopwatch.GetElapsedTime(started);
         public bool IsRequested => Volatile.Read(ref requested) != 0;
         public void Request() => Volatile.Write(ref requested, 1);
     }
@@ -42,14 +78,23 @@ public sealed partial class BuildingEditorMod : Mod
 
     private sealed record MaterialChoice(byte Id, string Label, ItemId Icon, bool UsesFallbackName = false);
     private sealed record MaterialCatalog(MaterialChoice[] Sources, MaterialChoice[] Destinations);
-    private sealed record Selection(Scope Scope, byte Source, byte Destination, bool Remove, CameraSelection? Area, AltarSelection? AltarScan, bool IncludeUnseen);
-    private sealed record CameraSelection(long Session, BaseId Base, EditBatch[] Batches, int CellCount, byte[] MaterialIds);
+    private sealed record Selection(Scope Scope, byte Source, byte Destination, byte[]? RemovalMaterials,
+        CameraSelection? Area, AltarSelection? AltarScan, bool IncludeUnseen, int ThicknessAirGap)
+    {
+        public bool Remove => RemovalMaterials is not null;
+    }
+    private sealed record CameraSelection(long Session, BaseId Base, EditBatch[] Batches, int CellCount,
+        byte[] MaterialIds, Dictionary<CellPos, System.Numerics.Vector3> Directions,
+        HashSet<CellPos>? CleanupCells = null, AltarArea? UnseenAltar = null);
     private sealed record AltarSelection(long Session, BaseId Base, Scope Scope, AltarArea? Altar,
-        CellPos Min, CellPos Max, byte[] MaterialIds);
-    private sealed record EditPlan(long Session, BaseId Base, AltarArea? Altar, string Description, EditBatch[] Batches, bool Connected, bool Cleanup = false, HashSet<CellPos>? Visible = null)
+        CellPos Min, CellPos Max, byte[] MaterialIds, AltarMaterialBatch[] MaterialBatches);
+    private sealed record AltarMaterialBatch(CellBox Box, ushort[] RawCells, byte[] MaterialIds);
+    private sealed record EditPlan(long Session, BaseId Base, AltarArea? Altar, string Description, EditBatch[] Batches,
+        bool Connected, bool Cleanup = false, HashSet<CellPos>? Visible = null, EditBatch[]? AirGuards = null)
     {
         public int Count => Batches.Sum(batch => batch.Cells.Length);
     }
+
     private sealed record EditBatch(CellBox Box, CellEdit[] Cells);
     private readonly record struct CellEdit(int Index, ushort Before, ushort After, byte GrowthOwner = 0);
 
@@ -58,44 +103,122 @@ public sealed partial class BuildingEditorMod : Mod
         if (!Ui.Available)
             return;
 
+        settings = Config.Register<EditorSettings>(ConfigKind.Client);
+        defaultArea = Math.Clamp(settings.Value.DefaultArea, 0, Scopes.Length - 1);
+        Volatile.Write(ref scope, defaultArea);
+        removeAllDepth = settings.Value.RemoveAllDepth;
+        unseenBoundary = settings.Value.UnseenBoundary;
+        Volatile.Write(ref horizontalDepth, settings.Value.HorizontalAirDepth);
         LoadFallbackIcons();
+        Context.Tick.Pre += CheckEditingBase;
 
-        var screen = Ui.Screen("Building Editor", Draw, new UiScreenOptions
+        UiScreen? screen = null;
+        void CloseEditor() => screen?.Close();
+        screen = Ui.Screen("Building Editor", ui => Draw(ui, CloseEditor), new UiScreenOptions
         {
-            Width = 690,
-            Height = 440,
+            Width = 900,
+            Height = 600,
             Resizable = true,
             CloseOnEscape = true
         });
-        KeyBindings.Register("enshrouded-building-editor.toggle-editor", "F7", () =>
+        void OpenEditor()
         {
             if (screen.IsOpen)
                 return;
 
             if ((Scope)Volatile.Read(ref scope) == Scope.CameraArea && Volatile.Read(ref cameraArea) is null)
-                QueueScopeScan(Scope.CameraArea);
+                QueueCameraScan();
             materialField = MaterialField.None;
             showHelp = false;
             screen.Open();
-        }, "Open Building Editor", "Building Editor");
+        }
+
+        KeyBindings.Register("enshrouded-building-editor.toggle-editor", "F7", OpenEditor,
+            "Open Building Editor", "Building Editor");
+        KeyBindings.Register("enshrouded-building-editor.controller-editor", "Pad:LB+RB+Y", OpenEditor,
+            "Open Building Editor (controller)", "Building Editor");
+        Ui.Menus.Add(MenuLocation.PauseMenu, "Building Editor", OpenEditor);
+
+        UiScreen? probe = null;
+        probe = Ui.Screen("Aim Probe", ui =>
+        {
+            if (ui.Button("Close"))
+            {
+                probe?.Close();
+                return;
+            }
+
+            DrawAimProbe(ui);
+        }, new UiScreenOptions
+        {
+            Width = 660,
+            Height = 330,
+            Resizable = true,
+            CloseOnEscape = true
+        });
+        void OpenAimProbe()
+        {
+            QueueAimProbe();
+            if (!probe.IsOpen)
+                probe.Open();
+        }
+
+        KeyBindings.Register("enshrouded-building-editor.aim-probe", "Shift+F7", OpenAimProbe,
+            "Read aimed voxel", "Building Editor");
+        KeyBindings.Register("enshrouded-building-editor.controller-probe", "Pad:LB+RB+X", OpenAimProbe,
+            "Read aimed voxel (controller)", "Building Editor");
     }
 
     [Subscribe]
     private void OnServerStopping(ServerStoppingEvent _)
     {
+        Volatile.Write(ref scope, Volatile.Read(ref defaultArea));
+        ResetEditingArea("Choose an area and scan it before editing.");
+    }
+
+    private void CheckEditingBase(in TickInfo _)
+    {
+        if (editingBase is not { } expected || !Lifecycle.IsServerRunning ||
+            !Capabilities.Is("kiln.players") || !Capabilities.Is("stations.read"))
+            return;
+
+        foreach (var player in Players.All)
+        {
+            if (Bases.Of(player.Entity)?.Id == expected)
+                return;
+            break;
+        }
+
+        ResetEditingArea("You left the adjoining Flame Altar area. Scan again to edit.");
+    }
+
+    private void ResetEditingArea(string message)
+    {
+        editingBase = null;
         Interlocked.Increment(ref worldSession);
         Volatile.Read(ref activeScan)?.Request();
-        Volatile.Write(ref preview, null);
         Volatile.Write(ref undo, null);
         Volatile.Write(ref cameraArea, null);
         Volatile.Write(ref altarScan, null);
         Volatile.Write(ref cleanupResults, null);
         Volatile.Write(ref needsRefresh, false);
+        Volatile.Write(ref status, message);
     }
 
-    private void Draw(UiDraw ui)
+    private void Draw(UiDraw ui, Action closeEditor)
     {
-        if (ui.Button(showHelp ? "Back to Building Editor" : "Help"))
+        if (ui.Button("Close"))
+        {
+            closeEditor();
+            return;
+        }
+
+        ui.SameLine();
+        string helpLabel = showHelp ? "Back to Building Editor" : "Help";
+        var cursor = ui.Cursor;
+        float buttonWidth = Math.Min(cursor.AvailWidth, ui.MeasureText(helpLabel, 0).Width + cursor.FontSize);
+        ui.SetCursor(cursor.X + cursor.AvailWidth - buttonWidth, cursor.Y);
+        if (ui.Button(helpLabel, buttonWidth))
             showHelp = !showHelp;
         if (showHelp)
         {
@@ -110,15 +233,39 @@ public sealed partial class BuildingEditorMod : Mod
         var catalog = Volatile.Read(ref materials);
         var picker = catalog?.Sources;
         var targets = catalog?.Destinations;
-        var plan = Volatile.Read(ref preview);
         var previousEdit = Volatile.Read(ref undo);
         long session = Interlocked.Read(ref worldSession);
+        if (displayedSession != session)
+        {
+            displayedSession = session;
+            materialField = MaterialField.None;
+            materialFilter = "";
+            removalFilter = "";
+            removalMaterials.Clear();
+            source = 0;
+            destination = 0;
+        }
 
         var area = Volatile.Read(ref cameraArea);
         if (area?.Session != session)
             area = null;
 
         if (!busy)
+        {
+            bool visible = ui.BeginChild("building-editor-controls", 0, 0);
+            try
+            {
+                if (visible)
+                    DrawEditingControls();
+            }
+            finally
+            {
+                ui.EndChild();
+            }
+            return;
+        }
+
+        void DrawEditingControls()
         {
             bool scopeChanged = materialField == MaterialField.None && ui.Combo("Area", ref scope, Scopes);
             var selectedScope = (Scope)scope;
@@ -131,7 +278,6 @@ public sealed partial class BuildingEditorMod : Mod
             {
                 if (scopeChanged)
                 {
-                    Volatile.Write(ref preview, null);
                     Volatile.Write(ref cleanupResults, null);
                     Volatile.Write(ref cameraArea, null);
                     Volatile.Write(ref altarScan, null);
@@ -141,51 +287,76 @@ public sealed partial class BuildingEditorMod : Mod
                 }
 
                 bool hasArea = isCameraArea ? area is not null : scanned is not null;
-                if (ui.Button(hasArea && isCameraArea ? "Recapture view" : "Scan area"))
+                if (isCameraArea)
                 {
-                    QueueScopeScan(selectedScope);
-                    return;
+                    if (area is not null)
+                        ui.TextWrapped($"Captured {area.CellCount:N0} visible surface cells.");
+                    if (ui.Checkbox("Include Unseen Adjoining Material", ref includeUnseen) && area is not null)
+                    {
+                        Volatile.Write(ref needsRefresh, true);
+                        Queue(() => ScanCapturedArea(area), cancelableScan: true);
+                        return;
+                    }
+                    if (includeUnseen)
+                        ui.TextWrapped($"Both tabs follow face-connected cells of the same material within {UnseenBoundaries[unseenBoundary]}.");
                 }
-                if (hasArea && Volatile.Read(ref needsRefresh) && ui.Button("Refresh selected area"))
+
+                bool materialScanReady = hasArea && !Volatile.Read(ref needsRefresh);
+                var results = materialScanReady ? Volatile.Read(ref cleanupResults) : null;
+                bool refreshRequired = hasArea && (!materialScanReady || results is null);
+                if (isCameraArea)
                 {
-                    if (isCameraArea)
+                    if (ui.Button(hasArea ? "Recapture view" : "Scan area"))
+                    {
+                        QueueCameraScan();
+                        return;
+                    }
+                    if (refreshRequired && ui.Button("Refresh selected area"))
+                    {
                         Queue(() => ScanCapturedArea(area!), cancelableScan: true);
-                    else
-                        Queue(() => ScanAltarMaterials(selectedScope, scanned), cancelableScan: true);
+                        return;
+                    }
+                }
+                else if (ui.Button(refreshRequired ? "Refresh selected area" : "Scan area"))
+                {
+                    Queue(() => ScanAltarMaterials(selectedScope),
+                        cancelableScan: true);
                     return;
                 }
 
-                if (hasArea && !Volatile.Read(ref needsRefresh) &&
-                    Volatile.Read(ref cleanupResults) is { } results && ui.BeginTabBar("building-editor-tabs"))
+                if (ui.BeginTabBar("building-editor-tabs"))
                 {
-                    if (ui.BeginTab("Materials"))
+                    if (ui.BeginTab("Materials Substitution"))
                     {
-                        SelectTab(0);
-                        DrawMaterials();
+                        if (materialScanReady)
+                            DrawMaterials();
+                        else
+                            DrawScanRequirement();
                         ui.EndTab();
                     }
                     if (ui.BeginTab("Decay & Overgrowth"))
                     {
-                        SelectTab(1);
-                        DrawCleanup(ui, results, area, scanned);
+                        if (results is not null)
+                            DrawCleanup(ui, results, area, scanned, previousEdit?.Session == session);
+                        else
+                            DrawScanRequirement();
+                        ui.EndTab();
+                    }
+                    if (ui.BeginTab("Settings"))
+                    {
+                        DrawSettings(ui, isCameraArea ? area : null);
                         ui.EndTab();
                     }
                     ui.EndTabBar();
                 }
 
-                plan = Volatile.Read(ref preview);
-                if (Volatile.Read(ref pending) == 0 && plan is { Count: > 0 } && plan.Session == session &&
-                    ui.Button(previousEdit?.Session == session ? "Apply edit and replace undo history" : "Apply edit"))
-                {
-                    Volatile.Write(ref preview, null);
-                    Queue(() => ExecuteEdit(plan, restoring: false));
-                }
+                void DrawScanRequirement() =>
+                    ui.TextWrapped(hasArea ? "Refresh selected area before editing." : "Scan the selected area before editing.");
                 if (previousEdit?.Session == session)
                 {
                     ui.TextWrapped($"Undo available: {previousEdit.Description}");
-                    if (ui.Button("Undo last edit") && Volatile.Read(ref pending) == 0)
+                    if (DrawActionButton(ui, "Undo last edit", highlighted: true) && Volatile.Read(ref pending) == 0)
                     {
-                        Volatile.Write(ref preview, null);
                         Queue(() => ExecuteEdit(previousEdit, restoring: true));
                     }
                 }
@@ -198,29 +369,22 @@ public sealed partial class BuildingEditorMod : Mod
             void DrawMaterials()
             {
                 bool changed = false;
-                if (isCameraArea && materialField == MaterialField.None)
-                {
-                    if (area is not null)
-                        ui.TextWrapped($"Captured {area.CellCount:N0} visible surface cells.");
-                    changed |= ui.Checkbox("Include Unseen Adjoining Material", ref includeUnseen);
-                    if (includeUnseen)
-                        ui.TextWrapped("Follows connected cells of the chosen material within this altar group.");
-                }
                 var ids = isCameraArea ? area?.MaterialIds : scanned?.MaterialIds;
                 if (!ReferenceEquals(ids, displayedIds) || !ReferenceEquals(picker, displayedCatalog))
                 {
+                    if (!ReferenceEquals(ids, displayedIds))
+                        removalMaterials.Clear();
                     displayedIds = ids;
                     displayedCatalog = picker;
                     areaPicker = ids is { Length: > 0 }
-                        ? MakePicker(ids.Select(id => FindMaterial(id, picker)))
+                        ? MakePicker(ids.Select(MaterialSelectionId).Distinct().Select(id => FindMaterial(id, picker)))
                         : null;
                     source = 0;
                 }
-                string sourceLabel = action == 0 ? "From material" : "Material to remove";
                 if (materialField != MaterialField.None)
                 {
                     var choices = materialField == MaterialField.Source ? areaPicker : targets;
-                    string label = materialField == MaterialField.Source ? sourceLabel : "To material";
+                    string label = materialField == MaterialField.Source ? "From material" : "To material";
                     ref int selected = ref (materialField == MaterialField.Source ? ref source : ref destination);
                     if (choices is null)
                     {
@@ -228,59 +392,69 @@ public sealed partial class BuildingEditorMod : Mod
                     }
                     else if (DrawMaterialList(ui, label, choices, ref selected))
                     {
-                        Volatile.Write(ref preview, null);
-                        Volatile.Write(ref status, "Preview the updated selection.");
+                        Volatile.Write(ref status, "Review the updated selection.");
                     }
                     return;
                 }
                 changed |= ui.Combo("Action", ref action, Actions);
-                if (areaPicker is not null)
-                    DrawMaterialField(ui, action == 0 ? "From material" : "Material to remove",
-                        MaterialField.Source, areaPicker[source]);
+                if (areaPicker is not null && action == 0)
+                    DrawMaterialField(ui, "From material", MaterialField.Source, areaPicker[source]);
+                else if (areaPicker is not null)
+                    changed |= DrawRemovalMaterials(ui, areaPicker);
                 if (action == 0 && targets is { Length: > 1 } && areaPicker is not null)
                     DrawMaterialField(ui, "To material", MaterialField.Destination, targets[destination]);
                 if (changed)
                 {
-                    Volatile.Write(ref preview, null);
-                    Volatile.Write(ref status, "Preview the updated selection.");
+                    Volatile.Write(ref status, "Review the updated selection.");
                 }
 
                 if (picker is null && action == 0 && areaPicker is not null &&
                     ui.Button("Load material list"))
                     Queue(LoadMaterials);
-                string? previewRequirement = null;
+                string? editRequirement = null;
                 if (areaPicker is null)
-                    previewRequirement = "No editable materials found in the selected area.";
-                else if (source == 0)
-                    previewRequirement = action == 0 ? "Select From material." : "Select Material to remove.";
+                    editRequirement = "No editable materials found in the selected area.";
+                else if (action == 1 && removalMaterials.Count == 0)
+                    editRequirement = "Select at least one material to remove.";
+                else if (action == 0 && source == 0)
+                    editRequirement = "Select From material.";
                 else if (action == 0 && targets is { Length: <= 1 })
-                    previewRequirement = "No replacement materials are available.";
+                    editRequirement = "No replacement materials are available.";
                 else if (action == 0 && targets is null)
-                    previewRequirement = "Load the material list to select To material.";
+                    editRequirement = "Load the material list to select To material.";
                 else if (action == 0 && destination == 0)
-                    previewRequirement = "Select To material.";
-                else if (action == 0 && areaPicker[source].Id == targets![destination].Id)
-                    previewRequirement = "Select a different To material.";
-                if (previewRequirement is not null)
-                    ui.TextWrapped(previewRequirement);
-                if (ui.Button("Preview edit"))
+                    editRequirement = "Select To material.";
+                else if (action == 0 && areaPicker[source].Id != EggMaterialId && areaPicker[source].Id == targets![destination].Id)
+                    editRequirement = "Select a different To material.";
+                if (editRequirement is not null)
+                    ui.TextWrapped(editRequirement);
+                if (editRequirement is null && previousEdit?.Session == session)
+                    ui.TextWrapped("This edit replaces the previous Undo when cells are updated.");
+                if (ui.Button(action == 1 ? "Perform Removal" : "Perform Substitution"))
                 {
-                    if (previewRequirement is not null)
+                    if (editRequirement is not null)
                     {
-                        Volatile.Write(ref status, previewRequirement);
+                        Volatile.Write(ref status, editRequirement);
                     }
                     else if (areaPicker is not null)
                     {
+                        byte[]? toRemove = action == 1
+                            ? areaPicker.Where(choice => removalMaterials.Contains(choice.Id)).Select(choice => choice.Id).ToArray()
+                            : null;
                         var selection = new Selection(selectedScope, areaPicker[source].Id,
-                            targets?[destination].Id ?? 0, action == 1, area, scanned, isCameraArea && includeUnseen);
-                        Volatile.Write(ref preview, null);
-                        Queue(() => PreviewEdit(selection), cancelableScan: true);
+                            targets?[destination].Id ?? 0, toRemove, area, scanned, isCameraArea && includeUnseen,
+                            isCameraArea && action == 1 && !includeUnseen && removeAllDepth ? horizontalDepth : -1);
+                        Queue(() => RunMaterialEdit(selection), cancelableScan: true);
                     }
-                }            }
+                }
+            }
+            ui.Separator();
+            ui.TextWrapped(Volatile.Read(ref status));
         }
 
-        else if (Volatile.Read(ref activeScan) is { } scan)
+        if (Volatile.Read(ref activeScan) is { } scan)
         {
+            ui.Text($"Elapsed {scan.Elapsed:hh\\:mm\\:ss}");
             ui.TextWrapped("Press Esc to keep playing while the scan runs. Reopen Building Editor to review it.");
             if (scan.IsRequested)
                 ui.Text("Aborting scan after the current batch…");
@@ -292,26 +466,56 @@ public sealed partial class BuildingEditorMod : Mod
         if (Volatile.Read(ref scanProgress) is { Total: > 0 } progress)
             ui.Progress((float)progress.Complete / progress.Total, $"{progress.Complete:N0} / {progress.Total:N0} {progress.Unit}", -1);
         ui.TextWrapped(Volatile.Read(ref status));
-        if (plan?.Session == session && !busy)
-            ui.TextWrapped(plan.Description + $" — {plan.Count:N0} voxel cells.");
     }
 
-    private void SelectTab(int selected)
+    private void DrawSettings(UiDraw ui, CameraSelection? area)
     {
-        if (tab == selected)
-            return;
-        tab = selected;
-        Volatile.Write(ref preview, null);
+        int depth = Volatile.Read(ref horizontalDepth);
+        ui.Separator("General");
+        int selectedDefault = Volatile.Read(ref defaultArea);
+        if (ui.Combo("Default area", ref selectedDefault, Scopes))
+        {
+            Volatile.Write(ref defaultArea, selectedDefault);
+            SaveSetting(DefaultAreaKey, selectedDefault);
+        }
+        ui.TextWrapped("Starts the next world session in this scan mode.");
+
+        ui.Separator("Camera Area Mode");
+        if (ui.Combo("Unseen Adjoining boundary", ref unseenBoundary, UnseenBoundaries))
+        {
+            SaveSetting(UnseenBoundaryKey, unseenBoundary);
+            if (includeUnseen && area is not null)
+            {
+                Volatile.Write(ref needsRefresh, true);
+                Queue(() => ScanCapturedArea(area), cancelableScan: true);
+            }
+        }
+        if (ui.Checkbox("Remove all depth of the selected material", ref removeAllDepth))
+            SaveSetting(RemoveAllDepthKey, removeAllDepth);
+        ui.TextWrapped("Applies to Camera Area removal when Include Unseen Adjoining Material is off.");
+        ui.Text("Horizontal Air Depth to keep searching:");
+        bool changed = ui.Slider("##horizontal-depth", ref depth, 0, MaxHorizontalDepth);
+        if (changed)
+            Volatile.Write(ref horizontalDepth, depth);
+        var sliderState = ui.LastItemState;
+        if ((sliderState & UiItemState.DeactivatedAfterEdit) != 0 ||
+            (changed && (sliderState & UiItemState.Active) == 0))
+            SaveSetting(HorizontalDepthKey, depth);
+        ui.TextWrapped("Maximum consecutive air cells the removal can cross at the same height.");
+        if (Volatile.Read(ref settingsError) is { } message)
+            ui.TextWrapped(message);
     }
 
-    private void QueueScopeScan(Scope selection)
+    private void SaveSetting(string key, object value)
     {
-        if (selection == Scope.CameraArea)
-            Queue(CaptureCameraArea, cancelableScan: true);
-        else
-            Queue(() => ScanAltarMaterials(selection), cancelableScan: true);
+        Context.Scheduler.Post(() =>
+        {
+            bool saved = settings.TrySet(key, value, out var error);
+            Volatile.Write(ref settingsError, saved ? null : $"Could not save Building Editor settings. {error}");
+        });
     }
 
+    private void QueueCameraScan() => Queue(CaptureCameraArea, cancelableScan: true);
     private void Queue(Func<Task> job, bool cancelableScan = false)
     {
         if (!Lifecycle.IsServerRunning)
@@ -336,6 +540,10 @@ public sealed partial class BuildingEditorMod : Mod
         {
             CheckScan(session);
             await job();
+        }
+        catch (Exception) when (Interlocked.Read(ref worldSession) != session)
+        {
+            // The area reset already set the status for this operation.
         }
         catch (Exception) when (scan?.IsRequested == true)
         {
@@ -369,7 +577,7 @@ public sealed partial class BuildingEditorMod : Mod
     private async Task LoadMaterials()
     {
         await LoadCatalog();
-        Volatile.Write(ref status, "Choose the material and preview the edit.");
+        Volatile.Write(ref status, "Choose the materials for substitution or removal.");
     }
 
     private async Task TryLoadScanCatalog()
@@ -396,6 +604,7 @@ public sealed partial class BuildingEditorMod : Mod
             throw new InvalidOperationException($"Material list unavailable. {catalog.Reason}");
 
         var choices = Enumerable.Range(1, 255).Select(catalog.Get).OfType<VoxelMaterial>()
+            .Where(material => MaterialSelectionId((byte)material.CellId) == material.CellId)
             .Select(material =>
             {
                 byte id = (byte)material.CellId;
@@ -423,7 +632,7 @@ public sealed partial class BuildingEditorMod : Mod
         [new MaterialChoice(0, "Choose a material", default),
             .. choices.OrderBy(choice => choice.Label, StringComparer.CurrentCultureIgnoreCase)];
 
-    private string MaterialName(byte id) => FindMaterial(id, Volatile.Read(ref materials)?.Sources).Label;
+    private string MaterialName(byte id) => FindMaterial(MaterialSelectionId(id), Volatile.Read(ref materials)?.Sources).Label;
 
     private static MaterialChoice FindMaterial(byte id, MaterialChoice[]? picker) =>
         (picker is null ? null : Array.Find(picker, choice => choice.Id == id))
@@ -441,7 +650,7 @@ public sealed partial class BuildingEditorMod : Mod
         string kind = id < 128 ? "Terrain" : "Building";
         if (isDropMaterial)
             kind = "Material";
-        return new MaterialChoice(id, $"{kind} · {displayName} ({id})", icon, fallbackName is not null);
+        return new MaterialChoice(id, $"{kind} · {displayName}", icon, fallbackName is not null);
     }
 
     private static string? FallbackMaterialName(byte id) => FallbackMaterialNames.GetValueOrDefault(id);

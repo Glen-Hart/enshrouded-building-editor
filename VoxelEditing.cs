@@ -82,14 +82,14 @@ public sealed partial class BuildingEditorMod
             double.IsFinite(p.Z) && p.X > 0 && p.Y > 0 && p.Z > 0;
     }
 
-    private static IEnumerable<CellBox> Boxes(CellPos min, CellPos max)
+    private static IEnumerable<CellBox> Boxes(CellPos min, CellPos max, int batchEdge)
     {
-        for (int z = min.Z; z <= max.Z; z += BatchEdge)
-        for (int y = min.Y; y <= max.Y; y += BatchEdge)
-        for (int x = min.X; x <= max.X; x += BatchEdge)
+        for (int z = min.Z; z <= max.Z; z += batchEdge)
+        for (int y = min.Y; y <= max.Y; y += batchEdge)
+        for (int x = min.X; x <= max.X; x += batchEdge)
             yield return new CellBox(x, y, z,
-                Math.Min(BatchEdge, max.X - x + 1), Math.Min(BatchEdge, max.Y - y + 1),
-                Math.Min(BatchEdge, max.Z - z + 1));
+                Math.Min(batchEdge, max.X - x + 1), Math.Min(batchEdge, max.Y - y + 1),
+                Math.Min(batchEdge, max.Z - z + 1));
     }
 
 
@@ -112,102 +112,151 @@ public sealed partial class BuildingEditorMod
     private static bool HasMaterial(Voxel cell) =>
         cell.Material != 0 && (cell.IsBuilding || cell.Fill != 0);
 
-    private async Task PreviewEdit(Selection selection)
+    private async Task RunMaterialEdit(Selection selection)
+    {
+        var plan = await PrepareMaterialEdit(selection);
+        CheckScan(plan.Session);
+        if (plan.Count == 0)
+        {
+            Volatile.Write(ref status, "No matching cells found.");
+            return;
+        }
+
+        var scan = Interlocked.Exchange(ref activeScan, null);
+        if (scan?.IsRequested == true)
+            throw new OperationCanceledException();
+        Volatile.Write(ref scanProgress, null);
+        Volatile.Write(ref status, selection.Remove ? "Applying removal…" : "Applying substitution…");
+        await ExecuteEdit(plan, restoring: false);
+    }
+
+    private async Task<EditPlan> PrepareMaterialEdit(Selection selection)
     {
         var (player, zone) = RequireBase();
         long session = Interlocked.Read(ref worldSession);
-        AltarArea? altar = null;
         byte material = selection.Source;
-        if (material == 0 || (!selection.Remove && selection.Destination == 0))
-            throw new InvalidOperationException(selection.Remove ? "Select the material to remove." :
-                "Select both From material and To material.");
-        if (!selection.Remove && material == selection.Destination)
+        byte[] selectedMaterials = selection.RemovalMaterials ?? [material];
+        var selectedIds = selectedMaterials.ToHashSet();
+        if (selectedIds.Count == 0 || selectedIds.Contains(0))
+            throw new InvalidOperationException(selection.Remove ? "Select at least one material to remove." : "Select From material.");
+        if (!selection.Remove && selection.Destination == 0)
+            throw new InvalidOperationException("Select To material.");
+        if (!selection.Remove && material != EggMaterialId && material == selection.Destination)
             throw new InvalidOperationException("Choose a different To material.");
 
-        EditBatch[]? captured = null;
-        IEnumerable<CellBox> boxes;
-        string areaLabel;
-        if (selection.Scope == Scope.CameraArea)
+        if (selection.Scope != Scope.CameraArea)
         {
-            if (selection.Area is not { } area || area.Session != session || area.Base != zone.Id ||
-                !area.MaterialIds.Contains(material))
-                throw new InvalidOperationException("Capture Camera Area in this Flame Altar area and choose a captured material.");
-
-            captured = area.Batches;
-            boxes = captured.Select(batch => batch.Box);
-            areaLabel = Scopes[0];
-        }
-        else
-        {
-            if (selection.AltarScan is not { } scanned || !scanned.MaterialIds.Contains(material))
+            if (selection.AltarScan is not { } scanned || !selectedIds.IsSubsetOf(scanned.MaterialIds.Select(MaterialSelectionId)))
                 throw new InvalidOperationException("Scan the selected Flame Altar area and choose a material.");
 
             ValidateAltarScan(scanned, zone, session);
-            altar = scanned.Altar;
-            boxes = Boxes(scanned.Min, scanned.Max);
-            areaLabel = altar is not null ? Scopes[1] : $"{zone.Altars.Count} Flame Altar(s)";
+            var altarBatches = await PreviewAltarMaterials(selection, scanned, selectedIds, player);
+            ValidateAltarScan(scanned, RequireBase().Base, session);
+            string altarLabel = scanned.Altar is not null ? Scopes[1] : $"{zone.Altars.Count} Flame Altar(s)";
+            return CreateMaterialPlan(selection, session, zone.Id, scanned.Altar, altarLabel, altarBatches);
         }
 
-        if (selection.IncludeUnseen && captured is not null)
+        if (selection.Area is not { } camera || camera.Session != session || camera.Base != zone.Id ||
+            !selectedIds.IsSubsetOf(camera.MaterialIds.Select(MaterialSelectionId)))
+            throw new InvalidOperationException("Capture Camera Area in this Flame Altar area and choose a captured material.");
+
+        if (selection.IncludeUnseen || selection.ThicknessAirGap >= 0)
         {
-            var connected = await PreviewConnectedMaterial(selection, captured, player, zone, session);
-            PublishPreview(selection, session, zone.Id, null, "Camera Area and connected material", connected);
-            return;
+            var unseenAltar = selection.IncludeUnseen ? camera.UnseenAltar : null;
+            if (unseenAltar is not null && !ReadAltarAreas(zone).Contains(unseenAltar))
+                throw new InvalidOperationException("The selected Flame Altar changed. Refresh the Camera Area scan.");
+            var expandedBatches = new List<EditBatch>();
+            var guards = new List<EditBatch>();
+            foreach (byte id in selectedMaterials)
+            {
+                if (selection.IncludeUnseen)
+                    expandedBatches.AddRange(await TraceConnectedMaterial(selection with { Source = id },
+                        camera.Batches, player, zone, session, unseenAltar));
+                else
+                {
+                    var (edits, airGuards) = await PreviewRemovalThroughThickness(camera, id,
+                        selection.ThicknessAirGap, player, zone);
+                    expandedBatches.AddRange(edits);
+                    guards.AddRange(airGuards);
+                }
+            }
+            string expandedLabel = selection.IncludeUnseen
+                ? $"Camera Area · {UnseenBoundaries[unseenAltar is null ? 1 : 0]}"
+                : $"Camera Area · Horizontal air allowance {selection.ThicknessAirGap:N0}";
+            return CreateMaterialPlan(selection, session, zone.Id, unseenAltar, expandedLabel,
+                MergeBatches(expandedBatches), MergeBatches(guards, uniqueIndices: false));
         }
 
         var batches = new List<EditBatch>();
         int count = 0;
         int batchIndex = 0;
-        int totalBatches = captured?.Length ?? boxes.Count();
+        int totalBatches = camera.Batches.Length;
         Volatile.Write(ref status, "Scanning for matching cells…");
         Volatile.Write(ref scanProgress, new ScanProgress(0, totalBatches, "batches"));
-        foreach (var box in boxes)
+        foreach (var captured in camera.Batches)
         {
+            var box = captured.Box;
             var current = await Build.ReadAsync(box, ReadTimeout);
             CheckScan(session);
             if (Bases.Of(player)?.Id != zone.Id)
-                throw new InvalidOperationException("Stay in the selected Flame Altar build area while the preview runs.");
+                throw new InvalidOperationException("Stay in the selected Flame Altar build area while the edit is prepared.");
 
             var edits = new List<CellEdit>();
-            if (captured is not null)
+            foreach (var hit in captured.Cells)
             {
-                foreach (var hit in captured[batchIndex].Cells)
-                    if (current[hit.Index].Raw == hit.Before)
-                        AddMatch(hit.Index);
-            }
-            else
-            {
-                for (int i = 0; i < current.Length; i++)
-                    AddMatch(i);
-            }
-            batchIndex++;
-
-            void AddMatch(int index)
-            {
-                var cell = current[index];
-                if (cell.Material == material && HasMaterial(cell) && InScope(zone.Id, altar, PositionAt(box, index)))
-                    edits.Add(new CellEdit(index, cell.Raw, Replacement(cell, selection)));
+                var cell = current[hit.Index];
+                if (cell.Raw == hit.Before && selectedIds.Contains(MaterialSelectionId(cell.Material)) &&
+                    HasMaterial(cell) && InScope(zone.Id, null, PositionAt(box, hit.Index)))
+                {
+                    ushort after = Replacement(cell, selection);
+                    if (after != cell.Raw)
+                        edits.Add(new CellEdit(hit.Index, cell.Raw, after));
+                }
             }
 
             if (edits.Count != 0)
                 batches.Add(new EditBatch(box, edits.ToArray()));
             count += edits.Count;
-            Volatile.Write(ref scanProgress, new ScanProgress(batchIndex, totalBatches, "batches"));
+            Volatile.Write(ref scanProgress, new ScanProgress(++batchIndex, totalBatches, "batches"));
             Volatile.Write(ref status, $"Scanning… {count:N0} matching cells.");
             await Context.Scheduler.NextTick();
         }
 
-        PublishPreview(selection, session, zone.Id, altar, areaLabel, batches.ToArray());
+        return CreateMaterialPlan(selection, session, zone.Id, null, Scopes[0], batches.ToArray());
     }
 
-    private void PublishPreview(Selection selection, long session, BaseId zone, AltarArea? altar, string label, EditBatch[] batches)
+    private static EditBatch[] MergeBatches(List<EditBatch> batches, bool uniqueIndices = true)
     {
-        CheckScan(session);
-        string action = selection.Remove ? $"Remove {MaterialName(selection.Source)}" :
-            $"Replace {MaterialName(selection.Source)} with {MaterialName(selection.Destination)}";
-        Volatile.Write(ref preview, new EditPlan(session, zone, altar, $"{action} · {label}", batches, selection.IncludeUnseen));
-        Volatile.Write(ref status, batches.Length == 0 ? "No matching cells found." :
-            "Preview ready. Review the material and cell count before applying.");
+        var merged = new List<EditBatch>();
+        foreach (var group in batches.GroupBy(batch => batch.Box))
+        {
+            if (group.Count() == 1)
+            {
+                merged.Add(group.First());
+                continue;
+            }
+            var cells = new Dictionary<int, CellEdit>();
+            foreach (var cell in group.SelectMany(batch => batch.Cells))
+            {
+                if (!cells.TryAdd(cell.Index, cell) && uniqueIndices)
+                    throw new InvalidOperationException("A cell changed materials while preparing the edit. Try the edit again.");
+            }
+            merged.Add(new EditBatch(group.Key, cells.Values.ToArray()));
+        }
+        return merged.ToArray();
+    }
+
+    private EditPlan CreateMaterialPlan(Selection selection, long session, BaseId zone, AltarArea? altar,
+        string label, EditBatch[] batches, EditBatch[]? airGuards = null)
+    {
+        string action = selection.RemovalMaterials switch
+        {
+            [var material] => $"Remove {MaterialName(material)}",
+            { } materials => $"Remove {materials.Length:N0} materials",
+            null => $"Replace {MaterialName(selection.Source)} with {MaterialName(selection.Destination)}"
+        };
+        return new EditPlan(session, zone, altar, $"{action} · {label}", batches,
+            selection.IncludeUnseen || selection.ThicknessAirGap >= 0, AirGuards: airGuards);
     }
 
     private static ushort Replacement(Voxel source, Selection selection)
@@ -225,10 +274,11 @@ public sealed partial class BuildingEditorMod
     {
         CheckSession(plan.Session);
         if (plan.Connected && !restoring)
-            await CheckConnectedPreview(plan);
+            await CheckConnectedSelection(plan);
 
         var remaining = restoring ? plan.Batches.ToList() : new List<EditBatch>();
         var lastUndo = Volatile.Read(ref undo);
+        bool canRefreshScan = !restoring && !Volatile.Read(ref needsRefresh) && Volatile.Read(ref altarScan) is not null;
         int total = plan.Count;
         int changed = 0;
         try
@@ -243,8 +293,8 @@ public sealed partial class BuildingEditorMod
                     throw new InvalidOperationException("Return to the original Flame Altar area. Its build bounds must still match.");
 
                 if (plan.Connected && !restoring && batch.Cells.Any(cell =>
-                    current[cell.Index].Raw != cell.Before || !InScope(plan.Base, null, PositionAt(batch.Box, cell.Index))))
-                    throw new InvalidOperationException("The connected material changed while applying. Preview again before continuing.");
+                    current[cell.Index].Raw != cell.Before || !InScope(plan.Base, plan.Altar, PositionAt(batch.Box, cell.Index))))
+                    throw new InvalidOperationException("The connected material changed while applying. Refresh the selected area before trying again.");
 
                 var replacement = (Voxel[])current.Clone();
                 var mask = new bool[current.Length];
@@ -299,7 +349,7 @@ public sealed partial class BuildingEditorMod
                     }
 
                     if (plan.Connected && !restoring && verified.Length != valid.Count)
-                        throw new InvalidOperationException("Part of the connected edit could not be verified. Preview again before continuing.");
+                        throw new InvalidOperationException("Part of the connected edit could not be verified. Refresh the selected area before trying again.");
                 }
 
                 if (restoring)
@@ -311,6 +361,19 @@ public sealed partial class BuildingEditorMod
 
                 Volatile.Write(ref status, $"{(restoring ? "Undoing" : "Applying")}… {changed:N0} cells updated.");
                 await Context.Scheduler.NextTick();
+            }
+
+            CheckSession(plan.Session);
+            if (canRefreshScan && changed == total && changed != 0)
+            {
+                try
+                {
+                    await RefreshAltarAfterEdit(plan, remaining);
+                }
+                catch (Exception ex) when (Interlocked.Read(ref worldSession) == plan.Session)
+                {
+                    Log.Info($"Altar scan needs a full refresh after editing: {ex.Message}");
+                }
             }
 
             Volatile.Write(ref status, $"{(restoring ? "Restored" : "Updated")} {changed:N0} of {total:N0} cells. " +

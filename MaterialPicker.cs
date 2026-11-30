@@ -4,13 +4,22 @@ namespace EnshroudedBuildingEditor;
 
 public sealed partial class BuildingEditorMod
 {
+    private const byte EggMaterialId = 65;
+
+    private static byte MaterialSelectionId(byte id) => id switch
+    {
+        68 or 82 or 83 or 84 or 85 or 98 or 116 => EggMaterialId,
+        _ => id
+    };
     private static readonly Dictionary<byte, string> FallbackMaterialNames = new()
     {
         [5] = "Blue Radiance",
         [14] = "Mycelium Terrain",
         [16] = "Lava I",
         [34] = "Lava II",
-        [65] = "Lyre Eggs",
+        [37] = "Springlands Mud I",
+        [EggMaterialId] = "Lyre Eggs",
+        [73] = "Springlands Mud II",
         [129] = "Blue",
         [131] = "Green",
         [134] = "White",
@@ -102,6 +111,49 @@ public sealed partial class BuildingEditorMod
             if (!anyMatch)
                 ui.Text("No matching materials.");
             return false;
+        }
+        finally
+        {
+            ui.EndChild();
+        }
+    }
+
+    private bool DrawRemovalMaterials(UiDraw ui, MaterialChoice[] choices)
+    {
+        ui.Text($"Materials to remove ({removalMaterials.Count} selected)");
+        ui.InputText("Search materials##removal", ref removalFilter, 120);
+        bool changed = false;
+        bool visible = ui.BeginChild("removal-material-choices", 0, 125);
+        try
+        {
+            if (!visible)
+                return false;
+
+            bool anyMatch = false;
+            foreach (var choice in choices)
+            {
+                if (choice.Id == 0 ||
+                    !choice.Label.Contains(removalFilter, StringComparison.CurrentCultureIgnoreCase))
+                    continue;
+                anyMatch = true;
+                if (MaterialIcon(choice) is { } icon)
+                {
+                    float size = ui.Cursor.FontSize * 1.35f;
+                    ui.ImageTrimmed(icon, size, size);
+                    ui.SameLine();
+                }
+                bool selected = removalMaterials.Contains(choice.Id);
+                if (!ui.Checkbox($"{choice.Label}##remove-{choice.Id}", ref selected))
+                    continue;
+                if (selected)
+                    removalMaterials.Add(choice.Id);
+                else
+                    removalMaterials.Remove(choice.Id);
+                changed = true;
+            }
+            if (!anyMatch)
+                ui.Text("No matching materials.");
+            return changed;
         }
         finally
         {

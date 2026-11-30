@@ -16,17 +16,19 @@ public sealed partial class BuildingEditorMod
         public List<CellEdit> Edits { get; } = [];
     }
 
-    private async Task<EditBatch[]> PreviewConnectedMaterial(Selection selection, EditBatch[] captured,
-        EntityId player, BaseInfo zone, long session)
+    private async Task<EditBatch[]> TraceConnectedMaterial(Selection? selection, EditBatch[] captured,
+        EntityId player, BaseInfo zone, long session, AltarArea? altar)
     {
-        var min = Build.CellOf(zone.Min);
-        var max = Build.CellOf(zone.Max);
-        var frontier = new Queue<(CellPos Position, ushort? Seed)>();
+        var min = Build.CellOf(altar?.Min ?? zone.Min);
+        var max = Build.CellOf(altar?.Max ?? zone.Max);
+        var frontier = new Queue<(CellPos Position, byte? Material, ushort? Seed)>();
         foreach (var batch in captured)
         foreach (var hit in batch.Cells)
         {
-            if (new Voxel(hit.Before).Material == selection.Source)
-                frontier.Enqueue((CellAt(batch.Box, hit.Index), hit.Before));
+            if (selection is null)
+                frontier.Enqueue((CellAt(batch.Box, hit.Index), null, null));
+            else if (MaterialSelectionId(new Voxel(hit.Before).Material) == selection.Source)
+                frontier.Enqueue((CellAt(batch.Box, hit.Index), selection.Source, hit.Before));
         }
 
         var batches = new Dictionary<CellPos, ConnectedBatch>();
@@ -60,18 +62,22 @@ public sealed partial class BuildingEditorMod
             int index = point.X - start.X + (point.Y - start.Y) * BatchEdge +
                 (point.Z - start.Z) * BatchEdge * BatchEdge;
             var cell = batch.Cells[index];
-            if (batch.Visited[index] || (candidate.Seed is { } seed && seed != cell.Raw))
+            byte selectionId = selection is null ? cell.Material : MaterialSelectionId(cell.Material);
+            if (batch.Visited[index] || (candidate.Seed is { } seed && seed != cell.Raw) ||
+                (candidate.Material is { } material && material != selectionId))
                 continue;
             batch.Visited[index] = true;
 
-            if (cell.Material != selection.Source || !HasMaterial(cell) ||
-                !InScope(zone.Id, null, Build.CenterOf(point)))
+            if (!HasMaterial(cell) || (selection is null && !cell.IsBuilding) ||
+                !InScope(zone.Id, altar, Build.CenterOf(point)))
                 continue;
 
-            batch.Edits.Add(new CellEdit(index, cell.Raw, Replacement(cell, selection)));
+            ushort after = selection is null ? cell.Raw : Replacement(cell, selection);
+            if (selection is null || after != cell.Raw)
+                batch.Edits.Add(new CellEdit(index, cell.Raw, after));
             matched++;
             foreach (var (x, y, z) in AdjacentFaces)
-                frontier.Enqueue((new CellPos(point.X + x, point.Y + y, point.Z + z), null));
+                frontier.Enqueue((new CellPos(point.X + x, point.Y + y, point.Z + z), selectionId, null));
         }
 
         CheckPlayerZone();
@@ -86,21 +92,23 @@ public sealed partial class BuildingEditorMod
         }
     }
 
-    private async Task CheckConnectedPreview(EditPlan plan)
+    private async Task CheckConnectedSelection(EditPlan plan)
     {
-        Volatile.Write(ref status, "Verifying connected material before applying…");
-        Volatile.Write(ref scanProgress, new ScanProgress(0, plan.Batches.Length, "batches"));
+        Volatile.Write(ref status, "Verifying the expanded selection before applying…");
+        int total = plan.Batches.Length + (plan.AirGuards?.Length ?? 0);
+        Volatile.Write(ref scanProgress, new ScanProgress(0, total, "batches"));
         int complete = 0;
-        foreach (var batch in plan.Batches)
+        foreach (var batch in plan.Batches.Concat(plan.AirGuards ?? []))
         {
             var current = await Build.ReadAsync(batch.Box, ReadTimeout);
             CheckSession(plan.Session);
             var (_, zone) = RequireBase();
-            if (zone.Id != plan.Base || batch.Cells.Any(cell =>
-                current[cell.Index].Raw != cell.Before || !InScope(plan.Base, null, PositionAt(batch.Box, cell.Index))))
-                throw new InvalidOperationException("The connected material or its build area changed. Preview the edit again.");
+            if (zone.Id != plan.Base || (plan.Altar is { } altar && !ReadAltarAreas(zone).Contains(altar)) ||
+                batch.Cells.Any(cell => current[cell.Index].Raw != cell.Before ||
+                    !InScope(plan.Base, plan.Altar, PositionAt(batch.Box, cell.Index))))
+                throw new InvalidOperationException("The selected material, air gap, or build area changed. Refresh the selected area before trying again.");
 
-            Volatile.Write(ref scanProgress, new ScanProgress(++complete, plan.Batches.Length, "batches"));
+            Volatile.Write(ref scanProgress, new ScanProgress(++complete, total, "batches"));
             await Context.Scheduler.NextTick();
         }
 

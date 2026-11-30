@@ -12,8 +12,8 @@ public sealed partial class BuildingEditorMod
     private async Task CaptureCameraArea()
     {
         var (player, zone) = RequireBase();
+        editingBase = zone.Id;
         long session = Interlocked.Read(ref worldSession);
-        Volatile.Write(ref preview, null);
 
         Log.Info("Capturing Camera Area.");
         var visual = Camera.GetVisual();
@@ -31,6 +31,7 @@ public sealed partial class BuildingEditorMod
         int columns = SampleCount(horizontal, range, 121);
         int rows = SampleCount(vertical, range, 81);
         var hits = new Dictionary<CellPos, Voxel>();
+        var directions = new Dictionary<CellPos, Vector3>();
         int rays = 0;
         int totalRays = columns * rows;
         Volatile.Write(ref status, "Capturing Camera Area…");
@@ -51,7 +52,11 @@ public sealed partial class BuildingEditorMod
                 {
                     var voxel = Voxel.Of(block.Material, block.Fill);
                     if (HasMaterial(voxel))
-                        hits.TryAdd(Build.CellOf(block.Center), voxel);
+                    {
+                        var cell = Build.CellOf(block.Center);
+                        if (hits.TryAdd(cell, voxel))
+                            directions.Add(cell, direction);
+                    }
                 }
             }
 
@@ -80,7 +85,7 @@ public sealed partial class BuildingEditorMod
                 return new EditBatch(box, cells);
             }).ToArray();
 
-        await ScanCapturedArea(new CameraSelection(session, zone.Id, batches, hits.Count, []));
+        await ScanCapturedArea(new CameraSelection(session, zone.Id, batches, hits.Count, [], directions));
     }
 
     private static HashSet<CellPos>? CameraCells(CameraSelection? area) =>
@@ -94,13 +99,24 @@ public sealed partial class BuildingEditorMod
 
     private async Task ScanCapturedArea(CameraSelection area)
     {
-        Volatile.Write(ref preview, null);
         var (player, zone) = RequireBase();
         if (zone.Id != area.Base)
             throw new InvalidOperationException("Return to the captured Flame Altar area or recapture the view.");
         var visible = CameraCells(area)!;
+        var cleanupCells = visible;
+        AltarArea? unseenAltar = null;
+        if (includeUnseen)
+        {
+            if (unseenBoundary == 0)
+                unseenAltar = ResolveAltarSelection(Scope.CurrentAltar, player, zone, area.Session).Altar;
+            var connected = await TraceConnectedMaterial(null, area.Batches, player, zone, area.Session, unseenAltar);
+            cleanupCells = connected.SelectMany(batch => batch.Cells.Select(cell => CellAt(batch.Box, cell.Index)))
+                .ToHashSet();
+            cleanupCells.UnionWith(visible.Where(cell => unseenAltar is null || unseenAltar.Contains(Build.CenterOf(cell))));
+        }
+
         var tiles = new HashSet<CellPos>();
-        foreach (var cell in visible)
+        foreach (var cell in cleanupCells.Concat(visible))
         {
             tiles.Add(CameraTile(cell));
             foreach (var (x, y, z) in AdjacentFaces)
@@ -122,7 +138,7 @@ public sealed partial class BuildingEditorMod
             if (Bases.Of(player)?.Id != area.Base)
                 throw new InvalidOperationException("Stay in the selected Flame Altar build area while scanning.");
 
-            ScanAreaBatch(core, padded, cells, area.Base, null, visible, ids, cleanup);
+            ScanAreaBatch(core, padded, cells, area.Base, unseenAltar, cleanupCells, ids, cleanup, visible);
             if (captured.TryGetValue(tile, out var original))
             {
                 snapshots.Add(original with
@@ -142,10 +158,17 @@ public sealed partial class BuildingEditorMod
             await TryLoadScanCatalog();
 
         CheckScan(area.Session);
-        if (Bases.Of(player)?.Id != area.Base)
+        if (Bases.Of(player) is not { } currentZone || currentZone.Id != area.Base ||
+            (unseenAltar is not null && !ReadAltarAreas(currentZone).Contains(unseenAltar)))
             throw new InvalidOperationException("Stay in the selected Flame Altar build area while scanning.");
         PublishCleanup(cleanup);
-        Volatile.Write(ref cameraArea, area with { Batches = snapshots.ToArray(), MaterialIds = ids.ToArray() });
+        Volatile.Write(ref cameraArea, area with
+        {
+            Batches = snapshots.ToArray(),
+            MaterialIds = ids.ToArray(),
+            CleanupCells = cleanupCells,
+            UnseenAltar = unseenAltar
+        });
         Volatile.Write(ref needsRefresh, false);
         Volatile.Write(ref status, visible.Count == 0 ? "No editable surfaces within 20 m. Frame a closer surface and recapture." :
             $"Captured {visible.Count:N0} surface cells. Found {ids.Count:N0} materials and {cleanup.Sum(batch => batch.Matches.Length):N0} cleanup effects.");

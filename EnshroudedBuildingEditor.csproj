@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <KilnModId>enshrouded-building-editor</KilnModId>
     <KilnModName>Enshrouded Building Editor</KilnModName>
-    <Version>0.1.0</Version>
+    <Version>1.0.0</Version>
     <KilnPackageOutputPath>$(MSBuildProjectDirectory)/bin/$(Configuration)/</KilnPackageOutputPath>
     <KilnSide>both</KilnSide>
     <KilnServices>Ui,Build,Players,Stations,Content,World,Game,Camera</KilnServices>
