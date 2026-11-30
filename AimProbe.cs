@@ -15,9 +15,9 @@ public sealed partial class BuildingEditorMod
     {
         ui.TextWrapped(Volatile.Read(ref probeStatus));
         ui.Separator();
-        ui.TextWrapped("To report an issue, aim at the affected material and reopen Aim Probe. Select Save diagnostic ZIP, then attach the ZIP from the path below to your support message. Include what you expected and what happened.");
+        ui.TextWrapped(L("probe_help"));
 
-        if (Volatile.Read(ref probeReport) is { } report && ui.Button("Save diagnostic ZIP"))
+        if (Volatile.Read(ref probeReport) is { } report && ui.Button(L("save_diagnostic_zip")))
         {
             try
             {
@@ -51,7 +51,7 @@ public sealed partial class BuildingEditorMod
             $"unseen boundary: {UnseenBoundaries[unseenBoundary]}; remove all depth: {removeAllDepth}; air allowance: {depth - 1}.";
         if (!Lifecycle.IsServerRunning)
         {
-            const string message = "Open a locally hosted world first.";
+            string message = L("open_a_locally_hosted_world_first");
             Volatile.Write(ref probeStatus, message);
             Volatile.Write(ref probeReport, $"{ProbeHeader(settingsSummary)}{message}");
             Volatile.Write(ref probePending, 0);

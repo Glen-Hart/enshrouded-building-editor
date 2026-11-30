@@ -118,7 +118,7 @@ public sealed partial class BuildingEditorMod
         CheckScan(plan.Session);
         if (plan.Count == 0)
         {
-            Volatile.Write(ref status, "No matching cells found.");
+            Volatile.Write(ref status, L("no_matching_cells_found"));
             return;
         }
 
@@ -126,7 +126,7 @@ public sealed partial class BuildingEditorMod
         if (scan?.IsRequested == true)
             throw new OperationCanceledException();
         Volatile.Write(ref scanProgress, null);
-        Volatile.Write(ref status, selection.Remove ? "Applying removal…" : "Applying substitution…");
+        Volatile.Write(ref status, selection.Remove ? L("applying_removal") : L("applying_substitution"));
         await ExecuteEdit(plan, restoring: false);
     }
 
@@ -138,9 +138,9 @@ public sealed partial class BuildingEditorMod
         byte[] selectedMaterials = selection.RemovalMaterials ?? [material];
         var selectedIds = selectedMaterials.ToHashSet();
         if (selectedIds.Count == 0 || selectedIds.Contains(0))
-            throw new InvalidOperationException(selection.Remove ? "Select at least one material to remove." : "Select From material.");
+            throw new InvalidOperationException(selection.Remove ? L("select_at_least_one_material_to_remove") : L("select_from_material"));
         if (!selection.Remove && selection.Destination == 0)
-            throw new InvalidOperationException("Select To material.");
+            throw new InvalidOperationException(L("select_to_material"));
         if (!selection.Remove && material != EggMaterialId && material == selection.Destination)
             throw new InvalidOperationException("Choose a different To material.");
 
@@ -191,7 +191,7 @@ public sealed partial class BuildingEditorMod
         int count = 0;
         int batchIndex = 0;
         int totalBatches = camera.Batches.Length;
-        Volatile.Write(ref status, "Scanning for matching cells…");
+        Volatile.Write(ref status, L("scanning_for_matching_cells"));
         Volatile.Write(ref scanProgress, new ScanProgress(0, totalBatches, "batches"));
         foreach (var captured in camera.Batches)
         {
@@ -218,7 +218,7 @@ public sealed partial class BuildingEditorMod
                 batches.Add(new EditBatch(box, edits.ToArray()));
             count += edits.Count;
             Volatile.Write(ref scanProgress, new ScanProgress(++batchIndex, totalBatches, "batches"));
-            Volatile.Write(ref status, $"Scanning… {count:N0} matching cells.");
+            Volatile.Write(ref status, L("scan_matches", count));
             await Context.Scheduler.NextTick();
         }
 
@@ -359,7 +359,7 @@ public sealed partial class BuildingEditorMod
                         remaining.Add(batch with { Cells = retry.ToArray() });
                 }
 
-                Volatile.Write(ref status, $"{(restoring ? "Undoing" : "Applying")}… {changed:N0} cells updated.");
+                Volatile.Write(ref status, L(restoring ? "undo_progress" : "edit_progress", changed));
                 await Context.Scheduler.NextTick();
             }
 
@@ -376,8 +376,7 @@ public sealed partial class BuildingEditorMod
                 }
             }
 
-            Volatile.Write(ref status, $"{(restoring ? "Restored" : "Updated")} {changed:N0} of {total:N0} cells. " +
-                $"Skipped {total - changed:N0} cells.");
+            Volatile.Write(ref status, L(restoring ? "undo_result" : "edit_result", changed, total, total - changed));
         }
         catch (Exception ex)
         {

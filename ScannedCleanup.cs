@@ -123,20 +123,20 @@ public sealed partial class BuildingEditorMod
     {
         if (results.Rows.Length == 0)
         {
-            ui.Text("No supported decay or overgrowth found.");
+            ui.Text(L("no_supported_decay_or_overgrowth_found"));
             return;
         }
 
-        if (ui.Button("Select all"))
+        if (ui.Button(L("select_all")))
             Array.Fill(results.Selected, true);
         ui.SameLine();
-        if (ui.Button("Select Decay Only"))
+        if (ui.Button(L("select_decay_only")))
             SelectCleanupRows(decayOnly: true);
         ui.SameLine();
-        if (ui.Button("Select Overgrowth Only"))
+        if (ui.Button(L("select_overgrowth_only")))
             SelectCleanupRows(decayOnly: false);
         ui.SameLine();
-        if (ui.Button("Clear selection"))
+        if (ui.Button(L("clear_selection")))
             Array.Clear(results.Selected);
 
         void SelectCleanupRows(bool decayOnly)
@@ -146,11 +146,11 @@ public sealed partial class BuildingEditorMod
         }
         int selectedCount = results.Selected.Count(selected => selected);
         ui.SameLine();
-        if (DrawActionButton(ui, "Perform Cleanup", highlighted: selectedCount != 0))
+        if (DrawActionButton(ui, L("perform_cleanup"), highlighted: selectedCount != 0))
         {
             var selected = results.Rows.Where((_, index) => results.Selected[index]).ToHashSet();
             if (selected.Count == 0)
-                Volatile.Write(ref status, "Select at least one effect to clean up.");
+                Volatile.Write(ref status, L("select_at_least_one_effect_to_clean_up"));
             else
             {
                 var batches = results.Batches.Select(batch => new EditBatch(batch.Box,
@@ -176,10 +176,10 @@ public sealed partial class BuildingEditorMod
         }
 
         if (selectedCount != 0)
-            ui.TextWrapped($"{selectedCount:N0} of {results.Rows.Length:N0} rows selected for cleanup.");
+            ui.TextWrapped(L("cleanup_selected", selectedCount, results.Rows.Length));
 
         if (replacesUndo)
-            ui.TextWrapped("Perform Cleanup replaces the previous Undo when cells are updated.");
+            ui.TextWrapped(L("perform_cleanup_replaces_the_previous_undo_when_cells_are_updated"));
 
         float resultsHeight = Math.Max(145, ui.Cursor.AvailHeight - ui.Cursor.FontSize * 4);
         bool visible = ui.BeginChild("cleanup-results-scroll", 0, resultsHeight);
@@ -206,19 +206,19 @@ public sealed partial class BuildingEditorMod
     {
         var cursor = ui.Cursor;
         float padding = cursor.FontSize;
-        float effectX = cursor.X + ui.MeasureText("Select", 0).Width + padding;
-        float countX = effectX + results.Rows.Max(row => ui.MeasureText(row.Effect, 0).Width) + padding;
+        float effectX = cursor.X + ui.MeasureText(L("select"), 0).Width + padding;
+        float countX = effectX + results.Rows.Max(row => ui.MeasureText(EffectLabel(row.Effect), 0).Width) + padding;
         float countWidth = results.Counts.Max(count => ui.MeasureText(count.ToString("N0"), 0).Width);
-        float materialX = countX + Math.Max(countWidth, ui.MeasureText("Cells", 0).Width) + padding;
+        float materialX = countX + Math.Max(countWidth, ui.MeasureText(L("cells"), 0).Width) + padding;
         bool useColumns = materialX - cursor.X + padding * 8 <= cursor.AvailWidth;
 
         if (useColumns)
         {
-            ui.Text("Select");
+            ui.Text(L("select"));
             ui.SameLine(effectX, 0);
-            ui.Text("Effect");
+            ui.Text(L("effect"));
             ui.SameLine(countX, 0);
-            ui.Text("Cells");
+            ui.Text(L("cells"));
             ui.SameLine(materialX, 0);
             ui.Text("Material");
             ui.Separator();
@@ -231,14 +231,14 @@ public sealed partial class BuildingEditorMod
             string material = MaterialName(row.Material);
             if (!useColumns)
             {
-                ui.Checkbox($"{row.Effect} ({count})##cleanup-{index}", ref results.Selected[index]);
+                ui.Checkbox($"{EffectLabel(row.Effect)} ({count})##cleanup-{index}", ref results.Selected[index]);
                 ui.TextWrapped(material);
                 continue;
             }
 
             ui.Checkbox($"##cleanup-{index}", ref results.Selected[index]);
             ui.SameLine(effectX, 0);
-            ui.Text(row.Effect);
+            ui.Text(EffectLabel(row.Effect));
             ui.SameLine(countX, 0);
             ui.Text(count);
             ui.SameLine(materialX, 0);

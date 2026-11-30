@@ -34,12 +34,12 @@ public sealed partial class BuildingEditorMod
         var batches = new Dictionary<CellPos, ConnectedBatch>();
         int matched = 0;
         int checkedCells = 0;
-        Volatile.Write(ref status, "Tracing connected material from the visible Camera Area cells…");
+        Volatile.Write(ref status, L("tracing_connected_material_from_the_visible_camera_area_cells"));
         while (frontier.TryDequeue(out var candidate))
         {
             if (++checkedCells % ConnectedCellsPerTick == 0)
             {
-                Volatile.Write(ref status, $"Tracing connected material… {matched:N0} matching cells found.");
+                Volatile.Write(ref status, L("connected_matches", matched));
                 await Context.Scheduler.NextTick();
                 CheckPlayerZone();
             }
@@ -94,7 +94,7 @@ public sealed partial class BuildingEditorMod
 
     private async Task CheckConnectedSelection(EditPlan plan)
     {
-        Volatile.Write(ref status, "Verifying the expanded selection before applying…");
+        Volatile.Write(ref status, L("verifying_the_expanded_selection_before_applying"));
         int total = plan.Batches.Length + (plan.AirGuards?.Length ?? 0);
         Volatile.Write(ref scanProgress, new ScanProgress(0, total, "batches"));
         int complete = 0;

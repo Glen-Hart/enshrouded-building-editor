@@ -34,7 +34,7 @@ public sealed partial class BuildingEditorMod
         var directions = new Dictionary<CellPos, Vector3>();
         int rays = 0;
         int totalRays = columns * rows;
-        Volatile.Write(ref status, "Capturing Camera Area…");
+        Volatile.Write(ref status, L("capturing_camera_area"));
         Volatile.Write(ref scanProgress, new ScanProgress(0, totalRays, "samples"));
         for (int y = 0; y < rows; y++)
         for (int x = 0; x < columns; x++)
@@ -128,7 +128,7 @@ public sealed partial class BuildingEditorMod
         var ids = new HashSet<byte>();
         var cleanup = new List<CleanupBatch>();
         int complete = 0;
-        Volatile.Write(ref status, "Scanning captured surfaces for materials and cleanup effects…");
+        Volatile.Write(ref status, L("scanning_captured_surfaces_for_materials_and_cleanup_effects"));
         foreach (var tile in tiles)
         {
             var core = CameraBox(tile);
@@ -170,8 +170,8 @@ public sealed partial class BuildingEditorMod
             UnseenAltar = unseenAltar
         });
         Volatile.Write(ref needsRefresh, false);
-        Volatile.Write(ref status, visible.Count == 0 ? "No editable surfaces within 20 m. Frame a closer surface and recapture." :
-            $"Captured {visible.Count:N0} surface cells. Found {ids.Count:N0} materials and {cleanup.Sum(batch => batch.Matches.Length):N0} cleanup effects.");
+        Volatile.Write(ref status, visible.Count == 0 ? L("no_editable_surfaces_within_20_m_frame_a_closer_surface_and_recapture") :
+            L("camera_summary", visible.Count, ids.Count, cleanup.Sum(batch => batch.Matches.Length)));
     }
 
     private static int SampleCount(float slope, float range, int maximum) =>

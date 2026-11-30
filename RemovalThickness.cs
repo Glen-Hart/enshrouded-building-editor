@@ -38,7 +38,7 @@ public sealed partial class BuildingEditorMod
             }
             Log.Info($"Removal trace target {DescribeCell(target)}: {targetRaw}; captured directly: {visible.Contains(target)}; air allowance: {maxAirGap}.");
         }
-        Volatile.Write(ref status, "Checking the material behind captured cells…");
+        Volatile.Write(ref status, L("checking_the_material_behind_captured_cells"));
         foreach (var batch in area.Batches)
         foreach (var hit in batch.Cells)
         {

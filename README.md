@@ -35,3 +35,7 @@ dotnet build -c Release -t:KilnPack
 ```
 
 The package is written to `bin/Release`.
+
+## Translation scope
+
+Add translations only for text languages listed in Enshrouded under Settings → Game → Language. The game currently offers English, German, French, Italian, Spanish, Russian, Polish, Japanese, Korean, Brazilian Portuguese, Thai, Turkish, Chinese, Traditional Chinese, and Ukrainian. Building Editor includes a translation for each of those languages. Follow game uses the active game language, with English as the fallback. Use the Building Editor language selector to override the interface language. Game-supplied material names still follow the game language.

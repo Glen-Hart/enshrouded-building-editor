@@ -53,7 +53,7 @@ public sealed partial class BuildingEditorMod
             ui.SameLine();
         }
 
-        if (ui.Button($"{choice.Label}##{field}"))
+        if (ui.Button($"{MaterialLabel(choice)}##{field}"))
         {
             materialField = field;
             materialFilter = "";
@@ -63,16 +63,16 @@ public sealed partial class BuildingEditorMod
     private bool DrawMaterialList(UiDraw ui, string label, MaterialChoice[] choices, ref int selected)
     {
         ui.Separator(label);
-        if (ui.Button("Back"))
+        if (ui.Button(L("back")))
         {
             materialField = MaterialField.None;
             return false;
         }
 
         ui.SameLine();
-        ui.InputText("Search materials", ref materialFilter, 120);
+        ui.InputText(L("search_materials"), ref materialFilter, 120);
         if (choices.Any(choice => choice.UsesFallbackName))
-            ui.TextWrapped("* Name supplied by Building Editor when Kiln has no standard name.");
+            ui.TextWrapped(L("name_supplied_by_building_editor_when_kiln_has_no_standard_name"));
 
         bool visible = ui.BeginChild("material-choices", 0, 0);
         try
@@ -87,7 +87,7 @@ public sealed partial class BuildingEditorMod
                 var choice = choices[i];
                 if (i == 0 && materialFilter.Length > 0)
                     continue;
-                if (!choice.Label.Contains(materialFilter, StringComparison.CurrentCultureIgnoreCase))
+                if (!MaterialLabel(choice).Contains(materialFilter, StringComparison.CurrentCultureIgnoreCase))
                     continue;
 
                 anyMatch = true;
@@ -98,7 +98,7 @@ public sealed partial class BuildingEditorMod
                     ui.SameLine();
                 }
 
-                bool clickedRow = ui.Selectable($"{choice.Label}##material-{i}", selected == i, 0, iconSize, default);
+                bool clickedRow = ui.Selectable($"{MaterialLabel(choice)}##material-{i}", selected == i, 0, iconSize, default);
                 if (clickedIcon || clickedRow)
                 {
                     bool changed = selected != i;
@@ -109,7 +109,7 @@ public sealed partial class BuildingEditorMod
             }
 
             if (!anyMatch)
-                ui.Text("No matching materials.");
+                ui.Text(L("no_matching_materials"));
             return false;
         }
         finally
@@ -120,8 +120,8 @@ public sealed partial class BuildingEditorMod
 
     private bool DrawRemovalMaterials(UiDraw ui, MaterialChoice[] choices)
     {
-        ui.Text($"Materials to remove ({removalMaterials.Count} selected)");
-        ui.InputText("Search materials##removal", ref removalFilter, 120);
+        ui.Text(L("removal_selected", removalMaterials.Count));
+        ui.InputText(L("search_materials") + "##removal", ref removalFilter, 120);
         bool changed = false;
         bool visible = ui.BeginChild("removal-material-choices", 0, 125);
         try
@@ -133,7 +133,7 @@ public sealed partial class BuildingEditorMod
             foreach (var choice in choices)
             {
                 if (choice.Id == 0 ||
-                    !choice.Label.Contains(removalFilter, StringComparison.CurrentCultureIgnoreCase))
+                    !MaterialLabel(choice).Contains(removalFilter, StringComparison.CurrentCultureIgnoreCase))
                     continue;
                 anyMatch = true;
                 if (MaterialIcon(choice) is { } icon)
@@ -143,7 +143,7 @@ public sealed partial class BuildingEditorMod
                     ui.SameLine();
                 }
                 bool selected = removalMaterials.Contains(choice.Id);
-                if (!ui.Checkbox($"{choice.Label}##remove-{choice.Id}", ref selected))
+                if (!ui.Checkbox($"{MaterialLabel(choice)}##remove-{choice.Id}", ref selected))
                     continue;
                 if (selected)
                     removalMaterials.Add(choice.Id);
@@ -152,7 +152,7 @@ public sealed partial class BuildingEditorMod
                 changed = true;
             }
             if (!anyMatch)
-                ui.Text("No matching materials.");
+                ui.Text(L("no_matching_materials"));
             return changed;
         }
         finally

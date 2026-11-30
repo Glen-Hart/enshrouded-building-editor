@@ -46,7 +46,7 @@ public sealed partial class BuildingEditorMod
         var materialBatches = new List<AltarMaterialBatch>();
         var cleanup = new List<CleanupBatch>();
 
-        Volatile.Write(ref status, $"Scanning {Scopes[(int)selection]} with {AltarBatchEdge}³ batches…");
+        Volatile.Write(ref status, L("altar_scan", ScopeLabels()[(int)selection], AltarBatchEdge));
         Volatile.Write(ref scanProgress, new ScanProgress(0, total, "batches"));
         foreach (var box in boxes)
         {
@@ -82,7 +82,8 @@ public sealed partial class BuildingEditorMod
         double seconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
         string summary = $"{AltarBatchEdge}³ scan in {seconds:N2} s · {total:N0} batches · " +
             $"{ids.Select(MaterialSelectionId).Distinct().Count():N0} materials · {cleanup.Sum(batch => batch.Matches.Length):N0} cleanup matches.";
-        Volatile.Write(ref status, summary);
+        Volatile.Write(ref status, L("altar_summary", AltarBatchEdge, seconds, total,
+            ids.Select(MaterialSelectionId).Distinct().Count(), cleanup.Sum(batch => batch.Matches.Length)));
         Log.Info($"{Scopes[(int)selection]}: {summary}");
     }
 
@@ -125,7 +126,7 @@ public sealed partial class BuildingEditorMod
         var materials = scan.MaterialBatches.Where(batch => !affected.Contains(batch.Box)).ToList();
         var batchIds = new HashSet<byte>();
         int complete = 0;
-        Volatile.Write(ref status, "Refreshing edited altar batches…");
+        Volatile.Write(ref status, L("refreshing_edited_altar_batches"));
         Volatile.Write(ref scanProgress, new ScanProgress(0, affected.Count, "batches"));
         foreach (var core in affected)
         {
@@ -171,7 +172,7 @@ public sealed partial class BuildingEditorMod
     {
         var edits = new List<EditBatch>();
         var batches = scan.MaterialBatches.Where(batch => materials.Overlaps(batch.MaterialIds.Select(MaterialSelectionId))).ToArray();
-        Volatile.Write(ref status, "Preparing the edit from the altar scan…");
+        Volatile.Write(ref status, L("preparing_the_edit_from_the_altar_scan"));
         for (int batchIndex = 0; batchIndex < batches.Length; batchIndex++)
         {
             var batch = batches[batchIndex];
